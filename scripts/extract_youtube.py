@@ -8,6 +8,7 @@ Supports YouTube captions and falls back to Whisper for audio transcription.
 Usage:
     python extract_youtube.py <video_or_playlist_url>
     python extract_youtube.py <url> --whisper  # Force Whisper transcription
+    python extract_youtube.py <url> --lang pt-BR,pt,en  # Prefer Portuguese captions
 
 Output:
     JSON to stdout with video metadata and transcript(s)
@@ -113,7 +114,42 @@ def get_video_metadata(video_id: str) -> dict:
         }
 
 
-def get_transcript_from_captions(video_id: str) -> Optional[dict]:
+DEFAULT_LANGUAGES = ["en"]
+
+
+def parse_languages(value: Optional[str]) -> list:
+    """Parse a comma-separated language list such as 'pt-BR,pt,en'."""
+    if not value:
+        return list(DEFAULT_LANGUAGES)
+    langs = [item.strip() for item in value.split(",") if item.strip()]
+    return langs or list(DEFAULT_LANGUAGES)
+
+
+def select_transcript(available: list, preferred_languages: list):
+    """Pick the best transcript for the preferred languages.
+
+    Languages are tried in order. For each one, an exact code match wins over
+    a regional variant (so 'pt-BR' beats 'pt-PT', and 'pt' also accepts 'pt-BR'),
+    and a manually created transcript wins over an auto-generated one.
+    Falls back to the first available transcript.
+    """
+    for lang in preferred_languages:
+        wanted = lang.lower()
+        base = wanted.split("-")[0]
+        exact = [t for t in available if t.language_code.lower() == wanted]
+        same_base = [t for t in available
+                     if t.language_code.lower().split("-")[0] == base]
+        for group in (exact, same_base):
+            manual = [t for t in group if not t.is_generated]
+            if manual:
+                return manual[0]
+            if group:
+                return group[0]
+    return available[0]
+
+
+def get_transcript_from_captions(video_id: str,
+                                 languages: Optional[list] = None) -> Optional[dict]:
     """Try to get transcript from YouTube captions using new API (v1.0+)."""
     try:
         api = YouTubeTranscriptApi()
@@ -125,19 +161,9 @@ def get_transcript_from_captions(video_id: str) -> Optional[dict]:
         if not available:
             return None
 
-        # Prefer manually created English transcripts
-        selected = None
-        for t in available:
-            if t.language_code in ['en', 'en-US', 'en-GB']:
-                if not t.is_generated:
-                    selected = t
-                    break
-                elif selected is None or selected.is_generated:
-                    selected = t
-
-        # Fall back to any available transcript
-        if selected is None:
-            selected = available[0]
+        # Prefer manual transcripts in the preferred languages, then
+        # auto-generated ones, then any available transcript
+        selected = select_transcript(available, languages or DEFAULT_LANGUAGES)
 
         # Fetch the transcript
         transcript_data = selected.fetch()
@@ -170,8 +196,13 @@ def get_transcript_from_captions(video_id: str) -> Optional[dict]:
         return {"error": f"Caption extraction failed: {error_str}"}
 
 
-def get_transcript_from_whisper(video_id: str) -> Optional[dict]:
-    """Download audio and transcribe with Whisper (if available)."""
+def get_transcript_from_whisper(video_id: str,
+                                language: Optional[str] = None) -> Optional[dict]:
+    """Download audio and transcribe with Whisper (if available).
+
+    `language` is a Whisper language code such as 'pt'. When None, Whisper
+    detects the spoken language automatically.
+    """
     try:
         import whisper
         import tempfile
@@ -196,7 +227,8 @@ def get_transcript_from_whisper(video_id: str) -> Optional[dict]:
 
         # Transcribe with Whisper
         model = whisper.load_model("base")
-        result = model.transcribe(audio_path)
+        transcribe_opts = {"language": language} if language else {}
+        result = model.transcribe(audio_path, **transcribe_opts)
 
         # Clean up
         os.remove(audio_path)
@@ -251,20 +283,22 @@ def get_playlist_videos(playlist_id: str) -> list:
         return [{"error": str(e)}]
 
 
-def process_video(video_id: str, use_whisper: bool = False) -> dict:
+def process_video(video_id: str, use_whisper: bool = False,
+                  languages: Optional[list] = None,
+                  whisper_language: Optional[str] = None) -> dict:
     """Process a single video: get metadata and transcript."""
     result = get_video_metadata(video_id)
 
     # Try captions first (unless whisper forced)
     if not use_whisper:
-        transcript = get_transcript_from_captions(video_id)
+        transcript = get_transcript_from_captions(video_id, languages)
         if transcript and "error" not in transcript:
             result["transcript"] = transcript
             return result
 
     # Fall back to Whisper or if forced
     if use_whisper or not result.get("transcript"):
-        transcript = get_transcript_from_whisper(video_id)
+        transcript = get_transcript_from_whisper(video_id, whisper_language)
         if transcript:
             result["transcript"] = transcript
         else:
@@ -286,12 +320,24 @@ def main():
         help="Force Whisper transcription instead of YouTube captions"
     )
     parser.add_argument(
+        "--lang",
+        default=None,
+        help=("Comma-separated caption languages in order of preference, "
+              "e.g. 'pt-BR,pt,en'. A base code like 'pt' also accepts regional "
+              "variants (pt-BR, pt-PT). Default: en. When set, the first "
+              "language is also passed to Whisper; otherwise Whisper "
+              "auto-detects the language.")
+    )
+    parser.add_argument(
         "--playlist-info-only",
         action="store_true",
         help="For playlists, only list videos without extracting transcripts"
     )
 
     args = parser.parse_args()
+
+    languages = parse_languages(args.lang)
+    whisper_language = languages[0].split("-")[0].lower() if args.lang else None
 
     # Determine if URL is video or playlist
     playlist_id = extract_playlist_id(args.url)
@@ -320,12 +366,14 @@ def main():
                     continue
 
                 print(f"Processing video {i}/{len(videos)}: {video_info['title']}", file=sys.stderr)
-                result = process_video(video_info["video_id"], args.whisper)
+                result = process_video(video_info["video_id"], args.whisper,
+                                       languages, whisper_language)
                 output["videos"].append(result)
 
     elif video_id:
         output["type"] = "video"
-        output["video"] = process_video(video_id, args.whisper)
+        output["video"] = process_video(video_id, args.whisper,
+                                        languages, whisper_language)
 
     else:
         output["error"] = "Could not extract video or playlist ID from URL"

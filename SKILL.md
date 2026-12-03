@@ -74,10 +74,21 @@ python .claude/skills/youtube-to-skill/scripts/extract_youtube.py "<URL>"
 
 - Single videos: `youtube.com/watch?v=...` or `youtu.be/...`
 - Playlists: `youtube.com/playlist?list=...`
+- Non-English videos: pass `--lang` with the captions you want, in order of
+  preference, e.g. `--lang pt-BR,pt,en` for Portuguese. A base code such as `pt`
+  also accepts regional variants (`pt-BR`, `pt-PT`), and manual captions win over
+  auto-generated ones. Without `--lang` the script prefers English, as before.
+  Use the same language the video is spoken in when you run Whisper.
 
 Output: JSON with title, publish date, channel, and transcript.
 
 **Note the publish date** — older videos need more verification.
+
+**Write the skill in the user's language.** If the video or the user's request is
+in Portuguese (or any other language), write the skill's body and its `description`
+trigger phrases in that language, so the skill activates on the words the user
+actually types. Keep `name` lowercase-with-hyphens and keep commands and code
+unchanged.
 
 ---
 
